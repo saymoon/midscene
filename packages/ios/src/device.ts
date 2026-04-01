@@ -1,9 +1,11 @@
 import assert from 'node:assert';
 import {
   type DeviceAction,
+  type ElementCacheFeature,
   type InterfaceType,
   type LocateResultElement,
   type Point,
+  type Rect,
   type Size,
   getMidsceneLocationSchema,
   z,
@@ -29,7 +31,11 @@ import {
 import { sleep } from '@midscene/core/utils';
 import { DEFAULT_WDA_PORT } from '@midscene/shared/constants';
 import type { ElementInfo } from '@midscene/shared/extractor';
-import { createImgBase64ByFormat } from '@midscene/shared/img';
+import {
+  createImgBase64ByFormat,
+  cropPatchFromScreenshot,
+  findPatchInScreenshot,
+} from '@midscene/shared/img';
 import { getDebug } from '@midscene/shared/logger';
 import { normalizeForComparison } from '@midscene/shared/utils';
 import { WDAManager } from '@midscene/webdriver';
@@ -97,6 +103,8 @@ export class IOSDevice implements AbstractInterface {
   interfaceType: InterfaceType = 'ios';
   uri: string | undefined;
   options?: IOSDeviceOpt;
+  /** Cache the last screenshot to avoid redundant WDA calls (used by cacheFeatureForPoint) */
+  private lastScreenshotCache?: { base64: string; capturedAt: number };
 
   actionSpace(): DeviceAction<any>[] {
     const defaultActions = [
@@ -466,6 +474,8 @@ ScreenSize: ${size.width}x${size.height} (DPR: ${size.scale})
     try {
       const base64Data = await this.wdaBackend.takeScreenshot();
       const result = createImgBase64ByFormat('png', base64Data);
+      // Cache the screenshot for reuse by cacheFeatureForPoint (avoids extra WDA call)
+      this.lastScreenshotCache = { base64: result, capturedAt: Date.now() };
       debugDevice('Screenshot taken successfully');
       return result;
     } catch (error) {
@@ -1000,6 +1010,113 @@ ScreenSize: ${size.width}x${size.height} (DPR: ${size.scale})
       endpoint,
       data,
     );
+  }
+
+  // ─── Visual Cache (AbstractInterface) ─────────────────────────────
+  // These two methods activate Midscene's cache pipeline for iOS.
+  // The core pipeline (task-builder.ts) calls them automatically:
+  //   • cacheFeatureForPoint  – after AI locates an element for the 1st time
+  //   • rectMatchesCacheFeature – on subsequent runs to skip AI calls
+
+  /**
+   * Write-side: crop a visual patch around the element the AI just located.
+   * @param center Logical coordinates [x, y] (already divided by DPR by the core)
+   * @returns An ElementCacheFeature containing the base64 patch image
+   */
+  async cacheFeatureForPoint(
+    center: [number, number],
+  ): Promise<ElementCacheFeature> {
+    await this.initializeDevicePixelRatio();
+    const dpr = this.devicePixelRatio;
+
+    // Convert logical coords → physical screenshot pixel coords
+    const physX = Math.round(center[0] * dpr);
+    const physY = Math.round(center[1] * dpr);
+
+    debugDevice(
+      `cacheFeatureForPoint: logical=(${center[0]},${center[1]}) → physical=(${physX},${physY}) dpr=${dpr}`,
+    );
+
+    // Reuse the last screenshot if it was taken within 5 seconds
+    // (the core pipeline just took one for AI locate, no need to hit WDA again)
+    const REUSE_TTL_MS = 5000;
+    let screenshot: string;
+    if (
+      this.lastScreenshotCache &&
+      Date.now() - this.lastScreenshotCache.capturedAt < REUSE_TTL_MS
+    ) {
+      debugDevice(
+        'cacheFeatureForPoint: reusing cached screenshot (no extra WDA call)',
+      );
+      screenshot = this.lastScreenshotCache.base64;
+    } else {
+      screenshot = await this.screenshotBase64();
+    }
+
+    const { patchBase64, patchWidth, patchHeight, rect } =
+      await cropPatchFromScreenshot(screenshot, physX, physY, 40);
+
+    return {
+      visualPatch: patchBase64,
+      patchWidth,
+      patchHeight,
+      // Store the physical-pixel rect so we can use it as a search hint later
+      physicalRect: rect,
+    };
+  }
+
+  /**
+   * Read-side: find the cached visual patch in the current screenshot.
+   * @param feature The cache entry (contains visualPatch base64)
+   * @returns A Rect in **logical** coordinates (the core will transform to screenshot coords)
+   */
+  async rectMatchesCacheFeature(feature: ElementCacheFeature): Promise<Rect> {
+    const { visualPatch, physicalRect } = feature as {
+      visualPatch?: string;
+      physicalRect?: {
+        left: number;
+        top: number;
+        width: number;
+        height: number;
+      };
+    };
+
+    if (!visualPatch) {
+      throw new Error(
+        'No visualPatch in cache feature — this cache entry was not created by the iOS visual cache',
+      );
+    }
+
+    const screenshot = await this.screenshotBase64();
+    const result = await findPatchInScreenshot(
+      screenshot,
+      visualPatch,
+      0.85,
+      physicalRect, // search hint: where the element was last time
+    );
+
+    if (!result.found) {
+      throw new Error(
+        `Visual cache match failed (confidence: ${result.confidence.toFixed(4)})`,
+      );
+    }
+
+    await this.initializeDevicePixelRatio();
+    const dpr = this.devicePixelRatio;
+
+    // Convert physical-pixel rect → logical coords (expected by the core)
+    const logicalRect: Rect = {
+      left: Math.round(result.rect.left / dpr),
+      top: Math.round(result.rect.top / dpr),
+      width: Math.round(result.rect.width / dpr),
+      height: Math.round(result.rect.height / dpr),
+    };
+
+    debugDevice(
+      `rectMatchesCacheFeature: matched ncc=${result.confidence.toFixed(4)} physical=(${result.rect.left},${result.rect.top}) logical=(${logicalRect.left},${logicalRect.top})`,
+    );
+
+    return logicalRect;
   }
 
   async destroy(): Promise<void> {
