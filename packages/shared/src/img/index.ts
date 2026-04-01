@@ -23,3 +23,10 @@ export {
   compositeElementInfoImg,
   annotateRects,
 } from './box-select';
+export {
+  cropPatchFromScreenshot,
+  findPatchInScreenshot,
+  type CropPatchResult,
+  type VisualMatchResult,
+  type VisualMatchRect,
+} from './visual-match';
